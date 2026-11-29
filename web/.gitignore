@@ -43,3 +43,6 @@ next-env.d.ts
 .research-cache/
 
 .research-data/
+
+# Allow public environment template
+!.env.example
