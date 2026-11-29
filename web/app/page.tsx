@@ -1,6 +1,9 @@
 
 "use client";
 
+import ResearchWorkspace from "../components/research/research-workspace";
+
+
 import { useMemo, useState, useEffect, useRef } from "react";
 
 import {
@@ -56,7 +59,8 @@ type Page =
   | "Product Catalog"
   | "Catalog Audit"
   | "Review Center"
-  | "Export Center";
+  | "Export Center"
+  | "Online Research";
 
 const navigation: Page[] = [
   "Dashboard",
@@ -65,6 +69,7 @@ const navigation: Page[] = [
   "Guideline Manager",
   "Product Catalog",
   "Catalog Audit",
+  "Online Research",
   "Review Center",
   "Export Center",
 ];
@@ -1197,6 +1202,8 @@ export default function Home() {
   }
 
   const descriptions: Record<Page, string> = {
+    "Online Research": "Discover product information and research sources across your catalog.",
+
     Dashboard:
       "Monitor catalog quality and manage your product data.",
 
@@ -2603,6 +2610,14 @@ export default function Home() {
         )}
 
         {/* REVIEW CENTER */}
+
+        {page === "Online Research" && (
+          <ResearchWorkspace
+            sheets={sheets}
+            mappings={mappings}
+            customFields={customFields}
+          />
+        )}
 
         {page === "Review Center" && (
           <div className="space-y-5">
