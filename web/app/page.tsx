@@ -1,7 +1,26 @@
 
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useState, useEffect, useRef } from "react";
+
+import {
+  createWorkspace,
+  openWorkspace,
+  restoreWorkspace,
+  listWorkspaces,
+  renameWorkspace,
+  duplicateWorkspace,
+  deleteWorkspace,
+  downloadWorkspaceBackup,
+  importWorkspaceBackup,
+  type ProjectSummary,
+} from "../lib/project-manager";
+
+import {
+  createAutoSave,
+  formatLastSaved,
+  type AutoSaveState,
+} from "../lib/auto-save";
 
 import {
   importCatalogFiles,
@@ -110,7 +129,49 @@ function EmptyState({
   );
 }
 
+type WorkspaceData = {
+  sheets: CatalogSheet[];
+  activeSheetId: string;
+  mappings: Record<string, MappingResult>;
+  customFields: FieldDefinition[];
+  profiles: GuidelineProfile[];
+  profileId: string;
+  results: Record<string, CatalogAuditResult>;
+  approved: Record<string, string>;
+};
+
+function createEmptyWorkspace(): WorkspaceData {
+  return {
+    sheets: [],
+    activeSheetId: "",
+    mappings: {},
+    customFields: [],
+    profiles: structuredClone(GUIDELINE_PROFILES),
+    profileId: GUIDELINE_PROFILES[0].id,
+    results: {},
+    approved: {},
+  };
+}
+
 export default function Home() {
+  const [projectId, setProjectId] = useState("");
+  const [projectName, setProjectName] = useState("");
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
+  const [projectBusy, setProjectBusy] = useState(false);
+
+  const [saveState, setSaveState] = useState<AutoSaveState>({
+    status: "idle",
+    lastSavedAt: null,
+    error: null,
+  });
+
+  const autoSaveRef = useRef<
+    ReturnType<typeof createAutoSave<WorkspaceData>> | null
+  >(null);
+
+  const backupInputRef = useRef<HTMLInputElement>(null);
+
   const [page, setPage] =
     useState<Page>("Dashboard");
 
@@ -181,6 +242,304 @@ export default function Home() {
 
   const [ruleSeverity, setRuleSeverity] =
     useState<"warning" | "critical">("warning");
+
+  // WORKSPACE PERSISTENCE
+
+  const workspaceData = useMemo<WorkspaceData>(
+    () => ({
+      sheets,
+      activeSheetId,
+      mappings,
+      customFields,
+      profiles,
+      profileId,
+      results,
+      approved,
+    }),
+    [
+      sheets,
+      activeSheetId,
+      mappings,
+      customFields,
+      profiles,
+      profileId,
+      results,
+      approved,
+    ]
+  );
+
+  function applyWorkspaceData(data: WorkspaceData) {
+    setSheets(data.sheets);
+    setActiveSheetId(data.activeSheetId);
+    setMappings(data.mappings);
+    setCustomFields(data.customFields);
+    setProfiles(data.profiles);
+    setProfileId(data.profileId);
+    setResults(data.results);
+    setApproved(data.approved);
+    setSearch("");
+    setTablePage(1);
+    setSeverity("all");
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function initializeWorkspace() {
+      try {
+        let project =
+          await restoreWorkspace<WorkspaceData>();
+
+        if (!project) {
+          const existing = await listWorkspaces();
+
+          project = existing.length
+            ? await openWorkspace<WorkspaceData>(
+                existing[0].id
+              )
+            : await createWorkspace(
+                "My First Workspace",
+                createEmptyWorkspace()
+              );
+        }
+
+        const projectList = await listWorkspaces();
+
+        if (cancelled) return;
+
+        applyWorkspaceData(project.data);
+        setProjectId(project.id);
+        setProjectName(project.name);
+        setProjects(projectList);
+
+        setSaveState({
+          status: "saved",
+          lastSavedAt: project.updatedAt,
+          error: null,
+        });
+
+        setWorkspaceReady(true);
+      } catch (err) {
+        if (cancelled) return;
+
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to restore workspace."
+        );
+      }
+    }
+
+    void initializeWorkspace();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!workspaceReady || !projectId) return;
+
+    let active = true;
+
+    const engine = createAutoSave<WorkspaceData>(
+      projectId,
+      {
+        delay: 800,
+        onStatusChange: (state) => {
+          if (active) setSaveState(state);
+        },
+      }
+    );
+
+    autoSaveRef.current = engine;
+
+    return () => {
+      active = false;
+
+      if (autoSaveRef.current === engine) {
+        autoSaveRef.current = null;
+      }
+
+      void engine.dispose().catch(console.error);
+    };
+  }, [workspaceReady, projectId]);
+
+  useEffect(() => {
+    if (!workspaceReady || projectBusy) return;
+
+    autoSaveRef.current?.schedule(workspaceData);
+  }, [workspaceData, workspaceReady, projectBusy, projectId]);
+
+  useEffect(() => {
+    function handleBeforeUnload(event: BeforeUnloadEvent) {
+      if (autoSaveRef.current?.hasPendingChanges()) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    }
+
+    window.addEventListener(
+      "beforeunload",
+      handleBeforeUnload
+    );
+
+    return () => {
+      window.removeEventListener(
+        "beforeunload",
+        handleBeforeUnload
+      );
+    };
+  }, []);
+
+  // PROJECT MANAGEMENT
+
+  async function manageProject(
+    action: () => Promise<void>
+  ) {
+    if (!workspaceReady || projectBusy || busy) return;
+
+    setProjectBusy(true);
+    setError("");
+    setNotice("");
+
+    try {
+      await autoSaveRef.current?.saveNow(workspaceData);
+      await action();
+      setProjects(await listWorkspaces());
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Workspace operation failed."
+      );
+    } finally {
+      setProjectBusy(false);
+    }
+  }
+
+  function activateProject(
+    project: {
+      id: string;
+      name: string;
+      updatedAt: string;
+      data: WorkspaceData;
+    }
+  ) {
+    applyWorkspaceData(project.data);
+    setProjectId(project.id);
+    setProjectName(project.name);
+    setPage("Dashboard");
+
+    setSaveState({
+      status: "saved",
+      lastSavedAt: project.updatedAt,
+      error: null,
+    });
+  }
+
+  function handleNewProject() {
+    const name = window.prompt("New project name");
+
+    if (!name?.trim()) return;
+
+    void manageProject(async () => {
+      const project = await createWorkspace(
+        name,
+        createEmptyWorkspace()
+      );
+
+      activateProject(project);
+      setNotice("Workspace created successfully.");
+    });
+  }
+
+  function handleOpenProject(id: string) {
+    if (!id || id === projectId) return;
+
+    void manageProject(async () => {
+      const project =
+        await openWorkspace<WorkspaceData>(id);
+
+      activateProject(project);
+      setNotice("Workspace opened successfully.");
+    });
+  }
+
+  function handleRenameProject() {
+    const name = window.prompt(
+      "Rename project",
+      projectName
+    );
+
+    if (!name?.trim()) return;
+
+    void manageProject(async () => {
+      const project = await renameWorkspace(
+        projectId,
+        name
+      );
+
+      setProjectName(project.name);
+      setNotice("Workspace renamed.");
+    });
+  }
+
+  function handleDuplicateProject() {
+    void manageProject(async () => {
+      const copy = await duplicateWorkspace(projectId);
+
+      const project =
+        await openWorkspace<WorkspaceData>(copy.id);
+
+      activateProject(project);
+      setNotice("Workspace duplicated.");
+    });
+  }
+
+  function handleDeleteProject() {
+    if (!window.confirm(
+      "Permanently delete this workspace?"
+    )) return;
+
+    void manageProject(async () => {
+      const remaining = (await listWorkspaces())
+        .filter((project) => project.id !== projectId);
+
+      const replacement = remaining.length
+        ? await openWorkspace<WorkspaceData>(
+            remaining[0].id
+          )
+        : await createWorkspace(
+            "New Workspace",
+            createEmptyWorkspace()
+          );
+
+      await deleteWorkspace(projectId);
+
+      activateProject(replacement);
+      setNotice("Workspace deleted.");
+    });
+  }
+
+  function handleDownloadBackup() {
+    void manageProject(async () => {
+      await downloadWorkspaceBackup(projectId);
+      setNotice("Workspace backup downloaded.");
+    });
+  }
+
+  function handleRestoreBackup(file: File) {
+    void manageProject(async () => {
+      const restored = await importWorkspaceBackup(file);
+
+      const project =
+        await openWorkspace<WorkspaceData>(restored.id);
+
+      activateProject(project);
+      setNotice("Workspace backup restored.");
+    });
+  }
 
   const activeSheet = sheets.find(
     (sheet) => sheet.id === activeSheetId
@@ -868,7 +1227,7 @@ export default function Home() {
 
       {/* SIDEBAR */}
 
-      <aside className="fixed inset-y-0 left-0 z-20 flex w-64 flex-col bg-slate-950 p-5 text-white">
+      <aside className="fixed inset-y-0 left-0 z-20 flex w-64 flex-col overflow-y-auto bg-slate-950 p-5 text-white">
 
         <div className="mb-10 px-2 pt-2">
           <h1 className="text-2xl font-bold tracking-tight">
@@ -886,6 +1245,93 @@ export default function Home() {
         <p className="mb-3 px-3 text-[10px] font-semibold uppercase tracking-widest text-slate-500">
           Workspace
         </p>
+
+        <div className="mb-5 rounded-xl border border-slate-800 bg-slate-900 p-3">
+          <p className="mb-2 text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+            Active Project
+          </p>
+
+          <select
+            value={projectId}
+            disabled={!workspaceReady || projectBusy || busy}
+            onChange={(e) => handleOpenProject(e.target.value)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-800 p-2 text-xs text-white"
+          >
+            {!workspaceReady && (
+              <option value="">Loading workspace...</option>
+            )}
+
+            {projects.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
+              </option>
+            ))}
+          </select>
+
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            {[
+              ["New", handleNewProject],
+              ["Rename", handleRenameProject],
+              ["Duplicate", handleDuplicateProject],
+              ["Backup", handleDownloadBackup],
+              ["Restore", () => backupInputRef.current?.click()],
+              ["Delete", handleDeleteProject],
+            ].map(([label, action]) => (
+              <button
+                key={String(label)}
+                disabled={!workspaceReady || projectBusy || busy}
+                onClick={action as () => void}
+                className="rounded-md bg-slate-800 px-2 py-2 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              >
+                {String(label)}
+              </button>
+            ))}
+          </div>
+
+          <input
+            ref={backupInputRef}
+            type="file"
+            accept=".json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) handleRestoreBackup(file);
+              e.target.value = "";
+            }}
+          />
+
+          <div className="mt-3 border-t border-slate-800 pt-3">
+            <p className={
+              saveState.status === "error"
+                ? "text-xs text-red-400"
+                : saveState.status === "saved"
+                ? "text-xs text-emerald-400"
+                : "text-xs text-amber-400"
+            }>
+              {projectBusy
+                ? "Processing workspace..."
+                : saveState.status === "saved"
+                ? "All changes saved"
+                : saveState.status === "saving"
+                ? "Saving..."
+                : saveState.status === "pending"
+                ? "Unsaved changes"
+                : saveState.status === "error"
+                ? "Save failed"
+                : "Initializing..."}
+            </p>
+
+            <p className="mt-1 text-[10px] text-slate-500">
+              {formatLastSaved(saveState.lastSavedAt)}
+            </p>
+
+            {saveState.error && (
+              <p className="mt-1 text-xs text-red-400">
+                {saveState.error}
+              </p>
+            )}
+          </div>
+        </div>
 
         <nav className="space-y-1">
           {navigation.map((item) => (
@@ -905,7 +1351,7 @@ export default function Home() {
 
         <div className="mt-auto border-t border-slate-800 px-2 pt-5">
           <p className="text-xs text-slate-400">
-            CatalogFlow v0.2.0
+            CatalogFlow v0.3.0
           </p>
 
           <p className="mt-1 text-[10px] text-slate-500">
@@ -916,7 +1362,10 @@ export default function Home() {
 
       {/* MAIN CONTENT */}
 
-      <main className="ml-64 min-h-screen min-w-0 p-8">
+      <main
+        className="ml-64 min-h-screen min-w-0 p-8"
+        inert={!workspaceReady || projectBusy}
+      >
 
         <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
           <div>
